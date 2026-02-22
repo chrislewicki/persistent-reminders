@@ -1,0 +1,8 @@
+package.json
+package-lock.json
+src/pkjs/index.js
+
+node_modules/
+build/
+.lock*
+.claude/
