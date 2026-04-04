@@ -38,6 +38,8 @@ static TextLayer   *s_interval_layer;
 static TextLayer   *s_alarm_text_layer;
 static TextLayer   *s_alarm_hint_layer;
 
+static TextLayer   *s_hint_layer;
+
 static Layer       *s_progress_layer;
 
 static DictationSession *s_dictation_session;
@@ -103,6 +105,61 @@ static int prv_parse_digits(const char *p, int *out) {
   return count;
 }
 
+// Parses a written-out cardinal number (e.g., "fourteen", "forty-five", "twenty one").
+// Returns number of characters consumed (0 if not recognized).
+// Stores result in *out. Handles 1-99.
+static int prv_parse_written_number(const char *p, int *out) {
+  static const struct { const char *word; int val; } ones[] = {
+    {"nineteen", 19}, {"eighteen", 18}, {"seventeen", 17}, {"sixteen", 16},
+    {"fifteen", 15}, {"fourteen", 14}, {"thirteen", 13}, {"twelve", 12},
+    {"eleven", 11}, {"ten", 10}, {"nine", 9}, {"eight", 8}, {"seven", 7},
+    {"six", 6}, {"five", 5}, {"four", 4}, {"three", 3}, {"two", 2}, {"one", 1},
+  };
+  static const struct { const char *word; int val; } tens_words[] = {
+    {"ninety", 90}, {"eighty", 80}, {"seventy", 70}, {"sixty", 60},
+    {"fifty", 50}, {"forty", 40}, {"thirty", 30}, {"twenty", 20},
+  };
+
+  // Try tens (twenty through ninety), optionally followed by a ones word
+  for (int i = 0; i < (int)(sizeof(tens_words) / sizeof(tens_words[0])); i++) {
+    int tlen = (int)strlen(tens_words[i].word);
+    if (strncmp(p, tens_words[i].word, tlen) != 0) continue;
+
+    int total = tens_words[i].val;
+    int consumed = tlen;
+
+    // Optionally consume ones (1-9) after '-' or ' '
+    if (p[consumed] == '-' || p[consumed] == ' ') {
+      const char *q = p + consumed + 1;
+      for (int j = (int)(sizeof(ones) / sizeof(ones[0])) - 1; j >= 0; j--) {
+        if (ones[j].val >= 10) continue; // skip teens in compound
+        int olen = (int)strlen(ones[j].word);
+        if (strncmp(q, ones[j].word, olen) == 0 &&
+            !isalpha((unsigned char)q[olen])) {
+          total += ones[j].val;
+          consumed += 1 + olen;
+          break;
+        }
+      }
+    }
+
+    *out = total;
+    return consumed;
+  }
+
+  // Try ones and teens (one through nineteen)
+  for (int i = 0; i < (int)(sizeof(ones) / sizeof(ones[0])); i++) {
+    int olen = (int)strlen(ones[i].word);
+    if (strncmp(p, ones[i].word, olen) == 0 &&
+        !isalpha((unsigned char)p[olen])) {
+      *out = ones[i].val;
+      return olen;
+    }
+  }
+
+  return 0;
+}
+
 // Scans a lowercase string for the last " in <time>" phrase.
 // On success: returns total seconds (>0) and sets *text_end to the
 //   position in the string where " in ..." begins.
@@ -134,9 +191,10 @@ static int prv_parse_time_phrase(const char *low, int *text_end) {
   } else if (strncmp(p, "a second", 8) == 0 || strncmp(p, "one second", 10) == 0) {
     secs = 1;
   } else {
-    // Try: <N> <unit>
+    // Try: <N> <unit> (numeric or written-out)
     int n, pos;
     pos = prv_parse_digits(p, &n);
+    if (pos == 0) pos = prv_parse_written_number(p, &n);
     if (pos > 0 && n > 0 && p[pos] == ' ') {
       const char *unit = p + pos + 1;
       if (strncmp(unit, "second", 6) == 0) {
@@ -153,6 +211,7 @@ static int prv_parse_time_phrase(const char *low, int *text_end) {
           if (strncmp(q, "and ", 4) == 0) q += 4;
           int m, mpos;
           mpos = prv_parse_digits(q, &m);
+          if (mpos == 0) mpos = prv_parse_written_number(q, &m);
           if (mpos > 0 && m > 0 && q[mpos] == ' ' &&
               strncmp(q + mpos + 1, "minute", 6) == 0) {
             mins = m;
@@ -238,11 +297,11 @@ static void prv_stop_vibration(void) {
 }
 
 static void prv_start_alarm_vibration(void) {
-  // ~10 seconds of vibration: alternating long ON / short OFF segments
+  // ~6 seconds of vibration: alternating long ON / short OFF segments
   static const uint32_t segs[] = { 2000, 200, 2000, 200, 2000 };
   VibePattern pat = { .durations = segs, .num_segments = ARRAY_LENGTH(segs) };
   vibes_enqueue_custom_pattern(pat);
-  // After the initial pattern ends (~10.2s), start the recurring pulse
+  // After the initial pattern ends (~6s), start the recurring pulse
   s_initial_vibe_timer = app_timer_register(10500, prv_begin_pulse_sequence, NULL);
 }
 
@@ -320,8 +379,9 @@ static void prv_update_main_display(void) {
     text_layer_set_font(s_status_layer,
                         fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
     text_layer_set_text(s_status_layer, "Hold SELECT\nto set a reminder.");
+    text_layer_set_text(s_hint_layer, "");
   } else if (s_app_state == STATE_ACTIVE) {
-    // Use a smaller font so reminder text + time + hint all fit on screen.
+    // Use a smaller font so reminder text + time fit on screen.
     text_layer_set_font(s_status_layer,
                         fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD));
     int32_t target = persist_read_int(PERSIST_KEY_TARGET_TIME);
@@ -332,14 +392,15 @@ static void prv_update_main_display(void) {
     int s = remaining_s % 60;
     if (h > 0) {
       snprintf(status_buf, sizeof(status_buf),
-               "%s\n%d:%02d:%02d remaining\nHold to cancel",
+               "%s\n%d:%02d:%02d remaining",
                s_reminder_text, h, m, s);
     } else {
       snprintf(status_buf, sizeof(status_buf),
-               "%s\n%d:%02d remaining\nHold to cancel",
+               "%s\n%d:%02d remaining",
                s_reminder_text, m, s);
     }
     text_layer_set_text(s_status_layer, status_buf);
+    text_layer_set_text(s_hint_layer, "Hold SELECT to cancel");
   }
 
   if (s_progress_layer) layer_mark_dirty(s_progress_layer);
@@ -576,14 +637,16 @@ static void prv_main_window_load(Window *window) {
   // Layout constants
   int title_h        = PBL_IF_ROUND_ELSE(0, 28);
   int footer_h       = 44;
+  int hint_h         = 20;
   int progress_bar_h = 8;
   int footer_y       = b.origin.y + b.size.h - footer_h;
   int progress_y     = footer_y - progress_bar_h;
+  int hint_y         = progress_y - hint_h;
 
   // Status area: middle portion, white background / black text
   s_status_layer = text_layer_create(
       GRect(b.origin.x, b.origin.y + title_h,
-            b.size.w, b.size.h - title_h - progress_bar_h - footer_h));
+            b.size.w, b.size.h - title_h - hint_h - progress_bar_h - footer_h));
   text_layer_set_font(s_status_layer,
                       fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD));
   text_layer_set_text_alignment(s_status_layer, GTextAlignmentCenter);
@@ -591,6 +654,16 @@ static void prv_main_window_load(Window *window) {
   text_layer_set_background_color(s_status_layer, GColorClear);
   text_layer_set_text_color(s_status_layer, GColorBlack);
   layer_add_child(root, text_layer_get_layer(s_status_layer));
+
+  // Hint area: small label just above the progress bar, shown when a reminder
+  // is active so it doesn't compete with the reminder text and remaining time.
+  s_hint_layer = text_layer_create(GRect(b.origin.x, hint_y, b.size.w, hint_h));
+  text_layer_set_font(s_hint_layer, fonts_get_system_font(FONT_KEY_GOTHIC_14));
+  text_layer_set_text_alignment(s_hint_layer, GTextAlignmentCenter);
+  text_layer_set_overflow_mode(s_hint_layer, GTextOverflowModeWordWrap);
+  text_layer_set_background_color(s_hint_layer, GColorClear);
+  text_layer_set_text_color(s_hint_layer, GColorBlack);
+  layer_add_child(root, text_layer_get_layer(s_hint_layer));
 
   // Interval footer: spans from the content footer start to the physical
   // screen bottom, at full screen width. Using full bounds (not the inset)
@@ -624,6 +697,7 @@ static void prv_main_window_appear(Window *window) {
 static void prv_main_window_unload(Window *window) {
   if (s_title_layer) { text_layer_destroy(s_title_layer); s_title_layer = NULL; }
   text_layer_destroy(s_status_layer);
+  text_layer_destroy(s_hint_layer);
   text_layer_destroy(s_interval_layer);
   layer_destroy(s_progress_layer); s_progress_layer = NULL;
 }
